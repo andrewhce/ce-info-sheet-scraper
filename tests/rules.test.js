@@ -237,4 +237,30 @@ check('mission: "Admissions" is not a mission heading, and a quoted testimonial 
   assert.strictEqual(run([real]).mission.status, 'found', 'a real "Mission & Values" heading still works');
 });
 
+// ------------------------------------------------------------------ college enrollment ---
+// Found by the 25 Nov 2026 spot-check of 60 answers (see deliveries/scraper-test-2026-11-25).
+const collegePage = (blocks) => run([page('https://school.example/academics/college-counseling', ['college'], blocks)]).collegeEnrollment;
+check('college enrollment: "accepted to" colleges is not enrollment (The Buckley School)', () => {
+  assert.strictEqual(collegePage(['Typically, 100% of Buckley’s graduating seniors are accepted to 4-year colleges and universities.']).status, 'none');
+  assert.strictEqual(collegePage(['Last year 97% of our graduates were admitted to four-year colleges.']).status, 'none');
+  assert.strictEqual(collegePage(['100% of seniors received acceptance to a four-year university.']).status, 'none');
+  assert.strictEqual(collegePage(['An impressive 99% of our graduates receive college admission, often to four-year universities.']).status, 'none', 'admission is acceptance too (Oaks Christian)');
+  assert.strictEqual(collegePage(['100% of graduates seeking college/university admission gain acceptance.']).status, 'none', 'New Roads');
+});
+check('college enrollment: a graduate who goes on, enrolls or attends still counts, even when "accepted" is also in the sentence', () => {
+  assert.strictEqual(collegePage(['98% of our graduates enroll in four-year colleges and universities.']).value, '98%');
+  assert.strictEqual(collegePage(['96% of seniors attend a 4-year college after graduation.']).value, '96%');
+  assert.strictEqual(collegePage(['Every senior is accepted to college, and 94% of graduates matriculate to four-year universities.']).value, '94%');
+});
+check('college enrollment: a stat tile whose label wraps onto two lines keeps its own number, not the next tile\'s (Bishop O\'Dowd)', () => {
+  // [98%] [of Students Matriculate] [to 4-year Colleges] [78%] [2020 Advanced] [Placement Pass Rate]
+  const f = collegePage([{ k: 'p', text: '98%' }, { k: 'p', text: 'of Students Matriculate' }, { k: 'p', text: 'to 4-year Colleges' }, { k: 'p', text: '78%' }, { k: 'p', text: '2020 Advanced' }, { k: 'p', text: 'Placement Pass Rate' }, { k: 'p', text: '150' }, { k: 'p', text: 'Points Above National SAT Score Mean' }]);
+  assert.strictEqual(f.value, '98%', JSON.stringify(f));
+  assert.ok(/98%/.test(f.snippet) && /Matriculate/.test(f.snippet) && !/78%/.test(f.snippet), f.snippet);
+  // a plain tile with the number AFTER its label still works
+  assert.strictEqual(collegePage([{ k: 'p', text: 'Graduates attending four-year colleges' }, { k: 'p', text: '92%' }, { k: 'p', text: 'Average class size' }, { k: 'p', text: '14' }]).value, '92%');
+  // and the ordinary number-first tile
+  assert.strictEqual(collegePage([{ k: 'p', text: '95%' }, { k: 'p', text: 'matriculate to four-year colleges' }]).value, '95%');
+});
+
 console.log(`\n${passed} checks passed.`);

@@ -653,13 +653,29 @@ function rCollegeEnrollment(c) {
   const R1 = /(\d{2,3})\s*%[^.%]{0,90}?(?:four[- ]year|4[- ]year)\s+(?:colleges?|universit)/i;
   const R2 = /(\d{2,3})\s*%\s+(?:of\s+)?(?:our\s+|the\s+)?(?:graduates|seniors|graduating|class of)[^.%]{0,80}?(?:college|universit)/i;
   const R3 = /(?:four|4)[- ]year (?:colleges?|universit)[^.\d%]{0,40}(\d{2,3})\s*%/i;
+  // "100% of seniors are accepted to 4-year colleges" is about ACCEPTANCE, not about where graduates go (The Buckley School).
+  // Kept only when the same line also says they enroll, matriculate, attend or go on.
+  const ACCEPT = /\b(?:accepted|acceptance|admitted|admissions?|offered admission|received offers?)\b/i;
+  const GO_ON = /\b(?:enroll(?:s|ed|ing)?|matriculat\w*|attend(?:s|ed|ing)?|go(?:es)? on|going on|continue[sd]?|pursue[sd]?|head(?:s|ed|ing)? (?:to|off))\b/i;
+  // A stat tile whose label wraps onto two lines: [98%] [of Students Matriculate] [to 4-year Colleges] [78%] [2020 Advanced] [Placement Pass Rate].
+  // The second label line belongs to the number BEFORE it, not to the next tile's number (Bishop O'Dowd read 78% instead of 98%).
+  const wrappedTile = (it) => {
+    if (it.form !== 'B' || it.i == null) return null;
+    const main = (it.page.blocks || []).filter((b) => b.z === 'main');
+    const num = main[it.i - 3], l1 = main[it.i - 2], l2 = main[it.i - 1];
+    if (!num || !l1 || !l2 || !/^\s*\d{2,3}\s*%\s*$/.test(num.text) || /\d/.test(l1.text) || l1.text.length > 80 || l2.text.length > 80) return null;
+    return { text: `${num.text.trim()} ${l1.text.trim()} ${l2.text.trim()}`, i: it.i - 3 };
+  };
   const out = [];
   for (const it of [...c.idx.phrases, ...c.idx.sentences]) {
     const w = weightOf(it.page, { college: 3, facts: 3, pdf: 3, about: 1.5, home: 1, academics: 1, _: 0.4 });
     if (!w) continue;
-    const m = R1.exec(it.text) || R3.exec(it.text) || R2.exec(it.text);
+    const tile = wrappedTile(it);
+    const item = tile ? { ...it, text: tile.text, form: 'A', i: tile.i } : it;
+    const m = R1.exec(item.text) || R3.exec(item.text) || R2.exec(item.text);
     if (!m || Number(m[1]) > 100 || Number(m[1]) < 40) continue;
-    out.push(mk(m[1] + '%', it, 4 + w, 'high', { num: Number(m[1]) }));
+    if (ACCEPT.test(item.text) && !GO_ON.test(item.text)) continue;
+    out.push(mk(m[1] + '%', item, 4 + w, 'high', { num: Number(m[1]) }));
   }
   return best(out);
 }
