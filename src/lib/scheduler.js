@@ -50,8 +50,8 @@ function computeNextRun(cfg, fromMs = Date.now(), { afterRun = false } = {}) {
     const diff = (targetDay - d.getDay() + 7) % 7;
     d.setDate(d.getDate() + diff);
     if (afterRun && freq === 'biweekly') {
-      while (d.getTime() <= fromMs) d.setDate(d.getDate() + 7);
-      d.setDate(d.getDate() + 7);
+      // the first target time that is a full two weeks away, whether the run started before or after today's target time
+      while (d.getTime() <= fromMs + 13 * 86400000) d.setDate(d.getDate() + 7);
     } else if (d.getTime() <= fromMs || afterRun) {
       d.setDate(d.getDate() + (freq === 'biweekly' ? 14 : 7));
     }

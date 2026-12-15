@@ -309,11 +309,11 @@ async function receiveResults(req, res, user) {
   const chunks = [];
   let size = 0, tooBig = false;
   await new Promise((resolve, reject) => {
-    req.on('data', (c) => { size += c.length; if (size > MAX) tooBig = true; else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > MAX) { tooBig = true; chunks.length = 0; req.pause(); resolve(); } else chunks.push(c); });
     req.on('end', resolve); req.on('error', reject);
   }).catch(() => { tooBig = null; });
   if (tooBig === null) return send(res, 400, { error: 'The upload was interrupted. Please try again.' });
-  if (tooBig) return send(res, 413, { error: 'That file is bigger than 100 MB.' });
+  if (tooBig) { res.once('finish', () => req.destroy()); res.setHeader('Connection', 'close'); return send(res, 413, { error: 'That file is bigger than 100 MB.' }); }      // stop reading at once: a slow sender must not hold the connection
   if ((job && job.running) || externalRun()) return send(res, 409, { error: 'Wait for the running scrape to finish first.' });
   const list = data.getSchools();
   if (!list) return send(res, 400, { error: 'Load your School Information Sheet first, so the results can be matched to your schools.' });

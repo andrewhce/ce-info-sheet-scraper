@@ -13,8 +13,22 @@ const STATUSES = new Set(['ok', 'blocked', 'error', 'thin', 'robots', 'no-websit
 const MAX_FILE = 4 * 1024 * 1024;          // one school's result, unpacked
 const MAX_FILES = 1500;
 const MAX_TOTAL = 200 * 1024 * 1024;       // everything unpacked
+const MAX_FUTURE_MS = 24 * 60 * 60 * 1000; // a result dated further ahead than this is not believed (it would shadow every real one)
 
 class ShareError extends Error {}
+
+/** One zip entry's text, read in pieces and abandoned the moment it passes `max` bytes: the size written in the zip's header is only a claim. */
+function readCapped(entry, max) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let n = 0;
+    const h = entry.internalStream('uint8array');
+    h.on('data', (c) => { n += c.length; if (n > max) { h.pause(); reject(new ShareError('That file unpacks to far more than expected, so it was not used.')); } else chunks.push(c); });
+    h.on('error', reject);
+    h.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    h.resume();
+  });
+}
 
 /** Every result on this computer as one zip. */
 async function buildPackage({ resultsDir = PATHS.resultsDir, by = null } = {}) {
@@ -37,7 +51,7 @@ async function buildPackage({ resultsDir = PATHS.resultsDir, by = null } = {}) {
 
 function validResult(r, id) {
   if (!r || typeof r !== 'object' || Array.isArray(r) || r.id !== id) return false;
-  if (!STATUSES.has(r.status) || typeof r.scrapedAt !== 'string' || Number.isNaN(Date.parse(r.scrapedAt))) return false;
+  if (!STATUSES.has(r.status) || typeof r.scrapedAt !== 'string' || Number.isNaN(Date.parse(r.scrapedAt)) || Date.parse(r.scrapedAt) > Date.now() + MAX_FUTURE_MS) return false;
   if (typeof r.name !== 'string' || r.name.length > 300) return false;
   if (r.status === 'ok') {
     if (!r.fields || typeof r.fields !== 'object' || Array.isArray(r.fields) || !Array.isArray(r.pages)) return false;
@@ -55,7 +69,7 @@ async function importPackage(buffer, { resultsDir = PATHS.resultsDir, knownIds =
   try { zip = await JSZip.loadAsync(buffer); } catch { throw new ShareError('That is not a results file from this program. Choose a file made by "Save my results to a file".'); }
   const mf = zip.file('manifest.json');
   let manifest = null;
-  if (mf) { try { manifest = JSON.parse(await mf.async('string')); } catch { /* checked below */ } }
+  if (mf) { try { manifest = JSON.parse(await readCapped(mf, 1024 * 1024)); } catch { /* checked below */ } }
   if (!manifest || manifest.kind !== KIND) throw new ShareError('That zip is not a results file from this program.');
   if (!(manifest.format <= FORMAT)) throw new ShareError('That file was made by a newer version of the program. Ask for the newest copy of the program first.');
 
@@ -71,10 +85,12 @@ async function importPackage(buffer, { resultsDir = PATHS.resultsDir, knownIds =
     const entry = zip.file(name);
     const size = entry && entry._data && Number(entry._data.uncompressedSize);
     if (!size || size > MAX_FILE) { summary.invalid++; continue; }
-    total += size;
+    let text;
+    try { text = await readCapped(entry, MAX_FILE); } catch { summary.invalid++; continue; }      // real bytes, not the header's claim
+    total += text.length;
     if (total > MAX_TOTAL) throw new ShareError('That file unpacks to far more than expected, so it was not used.');
     let r;
-    try { r = JSON.parse(await entry.async('string')); } catch { summary.invalid++; continue; }
+    try { r = JSON.parse(text); } catch { summary.invalid++; continue; }
     if (!validResult(r, id)) { summary.invalid++; continue; }
     if (knownIds && !knownIds.has(id)) { summary.unknown++; if (summary.unknownNames.length < 8) summary.unknownNames.push(r.name); continue; }
     const target = path.join(resultsDir, id + '.json');
@@ -87,4 +103,4 @@ async function importPackage(buffer, { resultsDir = PATHS.resultsDir, knownIds =
   return { ...summary, from: { by: manifest.by || null, createdAt: manifest.createdAt || null, schools: manifest.schools || null } };
 }
 
-module.exports = { buildPackage, importPackage, ShareError, FORMAT };
+module.exports = { buildPackage, importPackage, readCapped, ShareError, FORMAT };

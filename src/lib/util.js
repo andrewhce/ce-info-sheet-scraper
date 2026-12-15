@@ -1,5 +1,6 @@
 'use strict';
 // Shared helpers: paths, config, small text utilities.
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -56,10 +57,12 @@ function readJson(file, fallback = null) {
 
 function writeJson(file, value, opts = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;      // its own name: two writers of one file must not share a temp file
   const ws = opts && opts.mode ? { encoding: 'utf8', mode: opts.mode } : 'utf8';
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 1), ws);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 1), ws);
+    fs.renameSync(tmp, file);
+  } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ } throw e; }
 }
 
 /** "St. Paul's School" -> "st-pauls-school" */

@@ -517,7 +517,12 @@ function plainText_(value, asLinks) {
 function writeValue_(cell, text, asLinks) {
   cell.setNumberFormat('@');   // keep it text: "6:1" must not become a time, "9-12" must not become a date
   var parts = asLinks ? linkLines_(text) : null;
-  if (!parts) { cell.setValue(text); return; }
+  if (!parts) {
+    // A school's website controls this text: one that starts with = + - or @ must stay text, never become a formula such as =IMPORTXML(...).
+    // A rich-text value is text only (the link path below already relies on that).
+    if (/^\s*[=+\-@]/.test(text)) cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(text).build()); else cell.setValue(text);
+    return;
+  }
   var full = parts.map(function (p) { return p.text; }).join('\n');
   var b = SpreadsheetApp.newRichTextValue().setText(full);
   var at = 0;
