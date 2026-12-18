@@ -26,12 +26,29 @@ const { createSlack } = require('./lib/slack');
 const SCRAPER_VERSION = '1.1.0';
 
 // Only one scrape may run at a time (two would double the load on the school websites).
-// The running scrape leaves a small note here that the dashboard also reads.
+// The running scrape acquires data/run.lock atomically so two starts cannot race.
 const LOCK = path.join(PATHS.data, 'run.lock');
+const LOCK_STALE_MS = 36 * 3600e3;
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 function otherRun() {
   const l = readJson(LOCK);
-  return l && l.pid !== process.pid && pidAlive(l.pid) && Date.now() - l.startedAt < 36 * 3600e3 ? l : null;
+  return l && l.pid !== process.pid && pidAlive(l.pid) && Date.now() - l.startedAt < LOCK_STALE_MS ? l : null;
+}
+function acquireLock(info) {
+  fs.mkdirSync(path.dirname(LOCK), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(LOCK, 'wx');
+      try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ...info }, null, 1), 'utf8'); } finally { fs.closeSync(fd); }
+      return null;
+    } catch (e) {
+      if (e.code !== 'EEXIST') return null;
+      const busy = otherRun();
+      if (busy) return busy;
+      try { fs.unlinkSync(LOCK); } catch { /* raced with another cleaner */ }
+    }
+  }
+  return otherRun();
 }
 function writeLock(info) { try { writeJson(LOCK, { pid: process.pid, ...info }); } catch { /* not fatal */ } }
 function clearLock() { try { const l = readJson(LOCK); if (l && l.pid === process.pid) fs.unlinkSync(LOCK); } catch { /* not fatal */ } }
@@ -102,17 +119,16 @@ async function main() {
     process.exit(0);
   }
   if (!targets.length) { console.error('No schools matched.'); process.exit(args.runDue ? 0 : 1); }
-  const busy = otherRun();
+  const label = scheduledLabel || (args.school.length ? (targets.length === 1 ? targets[0].name : `${targets.length} selected schools`)
+    : args.tier != null ? `Tier ${args.tier} schools` : args.pending ? 'Schools not scraped yet' : 'All schools');
+  const lock = { label, startedAt: Date.now(), schools: targets.length, sites: 0, done: 0, sitesDone: 0 };
+  const busy = acquireLock(lock);
   if (busy) {
     if (args.runDue) { console.log('Skipped scheduled run because another scrape is already running.'); process.exit(0); }
     console.error(`Another scrape is already running (${busy.label}, ${busy.done || 0} of ${busy.schools} schools done). Wait for it to finish or stop it first.`);
     process.exit(2);
   }
   if (dueSchedule) scheduler.markStarted();
-  const label = scheduledLabel || (args.school.length ? (targets.length === 1 ? targets[0].name : `${targets.length} selected schools`)
-    : args.tier != null ? `Tier ${args.tier} schools` : args.pending ? 'Schools not scraped yet' : 'All schools');
-  const lock = { label, startedAt: Date.now(), schools: targets.length, sites: 0, done: 0, sitesDone: 0 };
-  writeLock(lock);
   process.on('exit', clearLock);
   process.on('SIGINT', () => process.exit(130));
   process.on('SIGTERM', () => process.exit(143));
@@ -169,12 +185,16 @@ async function main() {
         // a website that still refuses automatic reading must not wipe out answers read from pages a person saved by hand
         const savedFile = path.join(PATHS.resultsDir, s.id + '.json');
         const saved = readJson(savedFile, null);
-        if (keepSavedPages(saved, crawl)) {
+        const keepPrevOk = saved && crawl.status !== 'ok' && (saved.status === 'ok' && (saved.source === 'saved-pages' || !saved.source || (saved.websiteStatus && saved.websiteStatus.status === 'ok')));
+        if (keepSavedPages(saved, crawl) || keepPrevOk) {
           writeJson(savedFile, { ...saved, lastAttempt: { at: new Date().toISOString(), status: crawl.status, detail: crawl.detail } });
           doneSchools++;
           const n = saved.counts || { found: 0, none: 0 };
-          emit({ type: 'school-done', id: s.id, name: s.name, status: 'ok', detail: 'the website still refuses automatic reading, so the answers read from pages saved by hand were kept',
-            found: n.found, total: n.found + n.none, changesCount: 0, changes: [], wrongSite: false, done: doneSchools, of: targets.length });
+          const keptMsg = keepSavedPages(saved, crawl)
+            ? 'the website still refuses automatic reading, so the answers read from pages saved by hand were kept'
+            : `the website check returned ${crawl.status}, so the previous good answers were kept`;
+          emit({ type: 'school-done', id: s.id, name: s.name, status: 'ok', detail: keptMsg,
+            found: n.found, total: n.found + n.none, changesCount: 0, changes: [], wrongSite: !!(saved.identity && saved.identity.ok === false), done: doneSchools, of: targets.length });
           continue;
         }
         let fields = {};

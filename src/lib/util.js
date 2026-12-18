@@ -90,13 +90,22 @@ function clip(s, n) {
   return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + '…';
 }
 
-/** example.com for www.example.com, admissions.example.com, example.co.uk etc. */
+/** example.com for www.example.com, admissions.example.com, example.co.uk, school.k12.ca.us, stmarys.bham.sch.uk, etc. */
+const MULTI_LABEL_TLDS = /^(?:co|ac|org|gov|sch|edu|com|net|ne|or|go|gen|mil|school)\.[a-z]{2}$/;
+const STATE_EDU_GOV = /^(?:nsw|vic|qld|sa|wa|tas|act|nt)\.edu\.au$|^(?:k12|cc|lib|state|gen|dst|cog|mus)\.[a-z]{2}\.us$/;
 function baseDomain(host) {
-  const parts = String(host).toLowerCase().replace(/^www\./, '').split('.');
+  const parts = String(host).toLowerCase().replace(/\.$/, '').replace(/^www\./, '').split('.');
   if (parts.length <= 2) return parts.join('.');
-  const two = parts.slice(-2).join('.');
-  if (/^(co|ac|org|gov|sch|edu|com|net)\.[a-z]{2}$/.test(two)) return parts.slice(-3).join('.');
-  return two;
+  const last3 = parts.slice(-3).join('.');
+  if (STATE_EDU_GOV.test(last3) && parts.length >= 4) {
+    const last4 = parts.slice(-4).join('.');
+    if (/^pvt\.k12\.[a-z]{2}\.us$/.test(last4) && parts.length >= 5) return parts.slice(-5).join('.');
+    return last4;
+  }
+  const last2 = parts.slice(-2).join('.');
+  if (last2 === 'sch.uk' && parts.length >= 4) return parts.slice(-4).join('.');   // *.sch.uk is a wildcard public suffix
+  if (MULTI_LABEL_TLDS.test(last2)) return last3;
+  return last2;
 }
 
 /** Scrub API keys, Slack webhooks, bearer tokens, and secret query params before logging or displaying errors. */

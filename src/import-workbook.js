@@ -5,12 +5,13 @@
 //   data/sheet/<id>.json what each school's existing tab already says, per template field
 //
 // Usage:  node src/import-workbook.js ["path/to/workbook.xlsx"]
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { loadWorkbookLean } = require('./lib/xlsx-lean');
 const { PATHS, loadConfig, resolveWorkbook, readJson, writeJson, slug, alnum, squash } = require('./lib/util');
 const { keyRows } = require('./lib/template');
-const { mergeAdded } = require('./lib/school-list');
+const { mergeAdded, divisionOf } = require('./lib/school-list');
 
 function cellText(cell) {
   let v = cell.value;
@@ -44,14 +45,6 @@ function cellLink(cell) {
 function isFormula(cell) {
   const v = cell.value;
   return !!(v && typeof v === 'object' && (v.formula != null || v.sharedFormula != null));
-}
-
-function divisionOf(name) {
-  const n = name.toLowerCase();
-  if (/\blower\b|elementary|preschool|junior school/.test(n)) return 'lower';
-  if (/\bmiddle\b/.test(n)) return 'middle';
-  if (/\bupper\b|\(high\)|high school/.test(n)) return 'upper';
-  return null;
 }
 
 /** "6-8" -> middle, "9-12" -> upper, "K-5" -> lower; null when the range spans divisions. */
@@ -127,11 +120,21 @@ async function main() {
     const own = (c) => { const cell = tws.getCell(r, c); return cell.isMerged && cell.master && cell.master.address !== cell.address ? '' : cellText(cell).trim(); };
     if (label.trim()) labels.push({ row: r, label, hintB: own(2), hintC: own(3) });
   }
+  // Stage all generated outputs before swapping them into data/, so a crash or timeout never leaves mixed files.
+  const stageDir = path.join(PATHS.data, `.import-stage-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  const stageSheetDir = path.join(stageDir, 'sheet');
+  const stageTemplate = path.join(stageDir, 'template.json');
+  const stageSchools = path.join(stageDir, 'schools.json');
+  const backupSheetDir = `${PATHS.sheetDir}.bak-${process.pid}`;
+  const backupTemplate = `${PATHS.template}.bak-${process.pid}`;
+  const backupSchools = `${PATHS.schools}.bak-${process.pid}`;
   const rows = keyRows(labels).map((f) => {
     const src = labels.find((l) => l.row === f.row);
     return { ...f, label: String(f.label).trim(), hintB: src.hintB || undefined, hintC: src.hintC || undefined };
   });
-  writeJson(PATHS.template, { importedAt: new Date().toISOString(), workbook: file, tab: cfg.templateTab, rows });
+  fs.mkdirSync(stageSheetDir, { recursive: true });
+  try {
+    writeJson(stageTemplate, { importedAt: new Date().toISOString(), workbook: file, tab: cfg.templateTab, rows });
 
   // ---- school list ----
   const lws = wb.getWorksheet(cfg.listTab);
@@ -222,6 +225,7 @@ async function main() {
   // ---- save existing tab values ----
   const prevData = readJson(PATHS.schools, null);
   const migrated = [];
+  const migratedWrites = [];
   if (prevData && Array.isArray(prevData.schools) && fs.existsSync(PATHS.resultsDir)) {
     const prevById = new Map(prevData.schools.map((x) => [x.id, x]));
     const newIds = new Set(schools.map((x) => x.id));
@@ -244,19 +248,18 @@ async function main() {
       const oldFile = path.join(PATHS.resultsDir, match.id + '.json');
       const prevRes = readJson(oldFile, null);
       if (prevRes) {
-        writeJson(targetRes, { ...prevRes, id: s.id, name: s.name });
+        migratedWrites.push([targetRes, { ...prevRes, id: s.id, name: s.name }]);
         migrated.push(`${match.name} -> ${s.name}`);
       }
     }
   }
 
-  fs.rmSync(PATHS.sheetDir, { recursive: true, force: true });
   for (const s of schools) {
     const mine = tabs.filter((t) => t.school === s);
     if (!mine.length) continue;
     // a list row with no website link can still take the link from its own tab
     if (!s.website && mine[0].c1) { s.website = mine[0].c1; s.websiteFromTab = true; }
-    writeJson(`${PATHS.sheetDir}/${s.id}.json`, {
+    writeJson(`${stageSheetDir}/${s.id}.json`, {
       id: s.id,
       tabs: mine.map((t) => ({
         tab: t.title, matchedBy: t.how, nameInTab: t.b1 || null, websiteInTab: t.c1 || null,
@@ -266,8 +269,47 @@ async function main() {
   }
   // schools added by hand (Schools page, "Add a school") stay on the list unless the sheet now lists them itself
   const withAdded = mergeAdded(schools);
-  writeJson(PATHS.schools, { importedAt: new Date().toISOString(), workbook: file, schools: withAdded.schools });
+  writeJson(stageSchools, { importedAt: new Date().toISOString(), workbook: file, schools: withAdded.schools });
+
+  // Commit staged outputs together; restore previous snapshot on any failure.
+  const hadSheet = fs.existsSync(PATHS.sheetDir);
+  const hadTemplate = fs.existsSync(PATHS.template);
+  const hadSchools = fs.existsSync(PATHS.schools);
+  let swappedSheet = false, swappedTemplate = false, swappedSchools = false;
+  try {
+    if (hadSheet) fs.renameSync(PATHS.sheetDir, backupSheetDir);
+    fs.renameSync(stageSheetDir, PATHS.sheetDir);
+    swappedSheet = true;
+    if (hadTemplate) fs.copyFileSync(PATHS.template, backupTemplate);
+    fs.renameSync(stageTemplate, PATHS.template);
+    swappedTemplate = true;
+    if (hadSchools) fs.copyFileSync(PATHS.schools, backupSchools);
+    fs.renameSync(stageSchools, PATHS.schools);
+    swappedSchools = true;
+    for (const [targetRes, payload] of migratedWrites) writeJson(targetRes, payload);
+  } catch (err) {
+    if (swappedSheet) {
+      fs.rmSync(PATHS.sheetDir, { recursive: true, force: true });
+      if (hadSheet && fs.existsSync(backupSheetDir)) fs.renameSync(backupSheetDir, PATHS.sheetDir);
+    }
+    if (swappedTemplate) {
+      if (hadTemplate && fs.existsSync(backupTemplate)) fs.renameSync(backupTemplate, PATHS.template);
+      else fs.rmSync(PATHS.template, { force: true });
+    }
+    if (swappedSchools) {
+      if (hadSchools && fs.existsSync(backupSchools)) fs.renameSync(backupSchools, PATHS.schools);
+      else fs.rmSync(PATHS.schools, { force: true });
+    }
+    throw err;
+  } finally {
+    fs.rmSync(backupSheetDir, { recursive: true, force: true });
+    fs.rmSync(backupTemplate, { force: true });
+    fs.rmSync(backupSchools, { force: true });
+  }
   if (withAdded.kept) console.log(`Schools added by hand and kept: ${withAdded.kept}`);
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
 
   const noTab = schools.filter((s) => !s.tabs.length);
   const orphan = tabs.filter((t) => !t.school);

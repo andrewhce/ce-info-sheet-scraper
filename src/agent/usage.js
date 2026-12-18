@@ -30,6 +30,7 @@ function costOf(model, usage) {
 
 /** An append-only file with one line per call. */
 function createLedger(file) {
+  let cache = { mtime: -1, size: -1, byMonth: new Map() };
   const read = () => {
     let text;
     try { text = fs.readFileSync(file, 'utf8'); } catch { return []; }
@@ -37,18 +38,38 @@ function createLedger(file) {
     for (const line of text.split('\n')) { if (!line) continue; try { rows.push(JSON.parse(line)); } catch { /* a damaged line is skipped */ } }
     return rows;
   };
+  const syncCache = () => {
+    let st;
+    try { st = fs.statSync(file); } catch { cache = { mtime: -1, size: -1, byMonth: new Map() }; return; }
+    if (st.mtimeMs === cache.mtime && st.size === cache.size) return;
+    const byMonth = new Map();
+    for (const r of read()) {
+      if (typeof r.at !== 'string' || r.at.length < 7) continue;
+      const k = r.at.slice(0, 7);
+      byMonth.set(k, (byMonth.get(k) || 0) + (Number(r.cost) || 0));
+    }
+    cache = { mtime: st.mtimeMs, size: st.size, byMonth };
+  };
   return {
     file,
     record(entry) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.appendFileSync(file, JSON.stringify(entry) + '\n', 'utf8');
+      fs.appendFileSync(file, JSON.stringify(entry) + '\n', { encoding: 'utf8', mode: 0o600 });
+      try {
+        const st = fs.statSync(file);
+        if (cache.mtime >= 0 && typeof entry.at === 'string' && entry.at.length >= 7) {
+          const k = entry.at.slice(0, 7);
+          cache.byMonth.set(k, (cache.byMonth.get(k) || 0) + (Number(entry.cost) || 0));
+          cache.mtime = st.mtimeMs;
+          cache.size = st.size;
+        }
+      } catch { cache.mtime = -1; }
     },
     /** Dollars spent in the calendar month (UTC) of `when`. */
     monthSpend(when = new Date()) {
+      syncCache();
       const key = when.toISOString().slice(0, 7);
-      let sum = 0;
-      for (const r of read()) if (typeof r.at === 'string' && r.at.startsWith(key)) sum += Number(r.cost) || 0;
-      return round(sum, 4);
+      return round(cache.byMonth.get(key) || 0, 4);
     },
     rows: read,
   };

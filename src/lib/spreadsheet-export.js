@@ -82,6 +82,15 @@ const VERDICT_FILL = {
   match: 'FFE3F3EA',
 };
 
+function filterSchoolsByStatus(schools, status) {
+  if (!status) return schools;
+  if (status === 'problem') return schools.filter((s) => !['ok', 'not-scraped'].includes(s.status) || s.wrongSite);
+  if (status === 'updated') return schools.filter((s) => s.changesCount > 0);
+  if (status === 'fills') return schools.filter((s) => s.fills > 0);
+  if (status === 'differs') return schools.filter((s) => s.differs > 0);
+  return schools.filter((s) => s.status === status);
+}
+
 function resolveSchools(ov, { all = false, ids = [], status = '' } = {}) {
   let schools = ov.schools;
   if (!all && ids.length) {
@@ -89,11 +98,7 @@ function resolveSchools(ov, { all = false, ids = [], status = '' } = {}) {
     schools = schools.filter((s) => wanted.has(s.id));
     if (schools.length !== wanted.size) throw new SpreadsheetExportError('One or more selected schools were not found.');
   }
-  if (status === 'problem') schools = schools.filter((s) => !['ok', 'not-scraped'].includes(s.status) || s.wrongSite);
-  else if (status === 'updated') schools = schools.filter((s) => s.changesCount > 0);
-  else if (status === 'fills') schools = schools.filter((s) => s.fills > 0);
-  else if (status === 'differs') schools = schools.filter((s) => s.differs > 0);
-  else if (status) schools = schools.filter((s) => s.status === status);
+  schools = filterSchoolsByStatus(schools, status);
   if (!schools.length) throw new SpreadsheetExportError('No schools match what you selected to export.');
   return schools;
 }
@@ -282,4 +287,4 @@ async function buildSpreadsheet({ format = 'xlsx', all = false, ids = [], status
   };
 }
 
-module.exports = { buildSpreadsheet, SpreadsheetExportError, csvSafe, VERDICT_TEXT, CONF_TEXT, STATUS_GUIDANCE };
+module.exports = { buildSpreadsheet, filterSchoolsByStatus, SpreadsheetExportError, csvSafe, VERDICT_TEXT, CONF_TEXT, STATUS_GUIDANCE };

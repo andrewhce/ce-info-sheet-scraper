@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const { PATHS, alnum, clip } = require('../lib/util');
 const schoolList = require('../lib/school-list');   // the checks the Add a school panel uses: the tool only checks and proposes, the person's click adds
+const { filterSchoolsByStatus } = require('../lib/spreadsheet-export');
 
 class ToolError extends Error {}   // the message goes back to the AI so it can correct itself
 
@@ -426,19 +427,28 @@ function createTools(deps) {
       if (!pages.length) throw new ToolError(`No cached website pages are listed for ${school.name}.`);
       const maxHits = int(input.max_hits, 1, 12, ctx && ctx.compact ? 4 : 5);
 
+      const hostCaches = new Map();
       const loadPageRec = (pageUrl) => {
         try {
           const host = new URL(pageUrl).hostname.replace(/[^a-z0-9.-]/gi, '_');
           const hostDir = path.join(cacheDir, host);
           const direct = path.join(hostDir, crypto.createHash('sha1').update(pageUrl).digest('hex').slice(0, 20) + '.json');
           if (fs.existsSync(direct)) return JSON.parse(fs.readFileSync(direct, 'utf8'));
-          if (fs.existsSync(hostDir)) {
-            for (const fn of fs.readdirSync(hostDir).slice(0, 60)) {
-              if (!fn.endsWith('.json') || fn === 'robots.json') continue;
-              const rec = JSON.parse(fs.readFileSync(path.join(hostDir, fn), 'utf8'));
-              if (rec && (rec.finalUrl === pageUrl || rec.url === pageUrl)) return rec;
+          if (!hostCaches.has(hostDir)) {
+            const byUrl = new Map();
+            if (fs.existsSync(hostDir)) {
+              for (const fn of fs.readdirSync(hostDir).slice(0, 60)) {
+                if (!fn.endsWith('.json') || fn === 'robots.json') continue;
+                try {
+                  const rec = JSON.parse(fs.readFileSync(path.join(hostDir, fn), 'utf8'));
+                  if (rec && rec.finalUrl) byUrl.set(rec.finalUrl, rec);
+                  if (rec && rec.url) byUrl.set(rec.url, rec);
+                } catch { /* ignore unreadable cache entry */ }
+              }
             }
+            hostCaches.set(hostDir, byUrl);
           }
+          return hostCaches.get(hostDir).get(pageUrl) || null;
         } catch { /* ignore unreadable cache entry */ }
         return null;
       };
@@ -550,11 +560,7 @@ function createTools(deps) {
         params.push('ids=' + ids.map(encodeURIComponent).join(','));
         desc = ids.length === 1 ? matched[0].name : `${ids.length} chosen schools`;
       } else if (status) {
-        if (status === 'problem') matched = matched.filter((s) => !['ok', 'not-scraped'].includes(s.status) || s.wrongSite);
-        else if (status === 'updated') matched = matched.filter((s) => s.changesCount > 0);
-        else if (status === 'fills') matched = matched.filter((s) => s.fills > 0);
-        else if (status === 'differs') matched = matched.filter((s) => s.differs > 0);
-        else matched = matched.filter((s) => s.status === status);
+        matched = filterSchoolsByStatus(matched, status);
         params.push('status=' + encodeURIComponent(status));
         desc = `schools matching "${status}"`;
       } else if (input.all === true) {

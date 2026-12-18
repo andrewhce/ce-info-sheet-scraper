@@ -8,6 +8,7 @@
 // Claude (Anthropic) is the real provider. Groq is only for trying the prototype out cheaply.
 const fs = require('fs');
 const path = require('path');
+const { writeJson } = require('../lib/util');
 
 const MODELS = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (most capable)' },
@@ -144,10 +145,7 @@ function createSettings(file, env = process.env, opts = {}) {
       if (!(cap >= 1 && cap <= 10000)) throw new SettingsError('The monthly cap should be between $1 and $10,000.');
       f.monthlyCapUsd = Math.round(cap * 100) / 100;
     }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(f, null, 1), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, file);
+    writeJson(file, f, { mode: 0o600 });
     return publicView();
   }
 

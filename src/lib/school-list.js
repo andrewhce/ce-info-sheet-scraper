@@ -100,6 +100,18 @@ function removeSchool(id) {
   writeJson(PATHS.schools, list);
   writeJson(addedFile(), loadAdded().filter((s) => s.id !== school.id));
   fs.rmSync(path.join(PATHS.resultsDir, school.id + '.json'), { force: true });
+  // clean stale spot-check and export history entries for the removed school
+  const expFile = path.join(PATHS.data, 'exports.json');
+  const exp = readJson(expFile, null);
+  if (exp && Object.prototype.hasOwnProperty.call(exp, school.id)) { delete exp[school.id]; writeJson(expFile, exp); }
+  const verFile = path.join(PATHS.data, 'verification.json');
+  const ver = readJson(verFile, null);
+  if (ver && ver.checks && typeof ver.checks === 'object') {
+    const prefix = school.id + '|';
+    let changed = false;
+    for (const k of Object.keys(ver.checks)) if (k.startsWith(prefix)) { delete ver.checks[k]; changed = true; }
+    if (changed) writeJson(verFile, ver, { mode: 0o600 });
+  }
   return school;
 }
 
@@ -120,4 +132,4 @@ function mergeAdded(sheetSchools) {
   return { schools: [...sheetSchools, ...extra], kept: extra.length };
 }
 
-module.exports = { addSchool, prepareSchool, removeSchool, mergeAdded, loadAdded, SchoolListError };
+module.exports = { addSchool, prepareSchool, removeSchool, mergeAdded, loadAdded, divisionOf, SchoolListError };

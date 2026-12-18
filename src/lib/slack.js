@@ -191,7 +191,7 @@ function createSlack({ file = path.join(PATHS.data, 'slack-config.json'), env = 
       saved.lastSentAt = new Date().toISOString();
       delete saved.lastError;
     }
-    writeJson(file, saved);
+    writeJson(file, saved, { mode: 0o600 });
   }
 
   async function sendTest() {

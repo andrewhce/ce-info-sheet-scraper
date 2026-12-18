@@ -8,8 +8,11 @@
 const fs = require('fs');
 const JSZip = require('jszip');
 const ExcelJS = require('exceljs');
+const { readCapped } = require('./results-package');
 
 const DEFAULT_LIMIT = { rows: 80, cols: 5 };
+const MAX_XML_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_TOTAL_XML_BYTES = 512 * 1024 * 1024;
 
 const decodeXml = (s) => String(s)
   .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
@@ -74,7 +77,20 @@ function trimSheetXml(xml, { rows, cols }) {
  */
 async function loadWorkbookLean(file, limits = {}) {
   const zip = await JSZip.loadAsync(fs.readFileSync(file));
-  const read = async (name) => { const f = zip.file(name); return f ? f.async('string') : null; };
+  let totalRead = 0;
+  const read = async (name) => {
+    const f = zip.file(name);
+    if (!f) return null;
+    const declared = f._data && Number(f._data.uncompressedSize);
+    if (declared > MAX_XML_ENTRY_BYTES) throw new Error('This workbook is larger than expected (sheet XML exceeds 64 MB unpacked).');
+    let text;
+    try { text = await readCapped(f, MAX_XML_ENTRY_BYTES); } catch {
+      throw new Error('This workbook is larger than expected (sheet XML exceeds 64 MB unpacked).');
+    }
+    totalRead += Buffer.byteLength(text, 'utf8');
+    if (totalRead > MAX_TOTAL_XML_BYTES) throw new Error('This workbook unpacks to more than 512 MB of sheet XML.');
+    return text;
+  };
   const wbXml = await read('xl/workbook.xml');
   const relsXml = await read('xl/_rels/workbook.xml.rels');
   if (!wbXml || !relsXml) throw new Error('This does not look like an Excel workbook.');

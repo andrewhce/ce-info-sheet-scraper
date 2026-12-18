@@ -51,28 +51,47 @@ function findBrowser() {
 
 /**
  * A tiny proxy on this computer: the browser is told to use it for everything (including 127.0.0.1), and each target is checked with
- * assertPublic (which throws for a private, loopback or metadata address) before anything is forwarded.
- * shortcut: the proxy looks the host up again to connect, so a DNS answer that changes between the check and the connection is not
- * caught (BUG-AUDIT finding 7); upgrade by connecting to the address that was checked.
+ * resolvePublic/assertPublic before anything is forwarded. When resolvePublic returns { url, address, family }, connections are pinned
+ * to that validated IP address so a second DNS lookup cannot rebind to a private target.
  * -> Promise<{ port, close }>
  */
-function startFilteringProxy(assertPublic) {
-  const checked = async (url) => (await assertPublic(url)) || new URL(url);
+function startFilteringProxy(assertPublic, resolvePublic) {
+  const checked = async (url) => {
+    if (typeof resolvePublic === 'function') {
+      const r = await resolvePublic(url);
+      if (r && r.url) return r;
+    }
+    const u = (await assertPublic(url)) || new URL(url);
+    return { url: u, address: null, family: 4 };
+  };
   const bare = (h) => h.replace(/^\[|\]$/g, '');
-  const tunnels = new Set();      // open https tunnels: closed together with the proxy, so none outlives the page it was made for
+  const tunnels = new Set();      // open https tunnels and plain http requests: closed together with the proxy
   const server = http.createServer(async (req, res) => {
-    let u;
-    try { u = await checked(req.url); } catch { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('blocked'); }
+    let target;
+    try { target = await checked(req.url); } catch { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('blocked'); }
+    const { url: u, address, family } = target;
     const headers = { ...req.headers, host: u.host };
     delete headers['proxy-connection'];
-    const up = http.request({ host: bare(u.hostname), port: u.port || 80, path: u.pathname + u.search, method: req.method, headers }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
-    up.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    const up = http.request({
+      host: bare(u.hostname),
+      port: u.port || 80,
+      path: u.pathname + u.search,
+      method: req.method,
+      headers,
+      ...(address ? { lookup: (_h, lopts, cb) => (lopts && lopts.all ? cb(null, [{ address, family }]) : cb(null, address, family)) } : {}),
+    }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+    tunnels.add(up);
+    const cleanup = () => { tunnels.delete(up); };
+    up.on('error', () => { cleanup(); if (!res.headersSent) res.writeHead(502); res.end(); });
+    up.on('close', cleanup);
+    res.on('close', () => { if (!res.writableEnded) up.destroy(); cleanup(); });
     req.pipe(up);
   });
   server.on('connect', async (req, socket, head) => {          // https: a tunnel to host:port
-    let u;
-    try { u = await checked('https://' + req.url); } catch { socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
-    const up = net.connect(Number(u.port) || 443, bare(u.hostname), () => {
+    let target;
+    try { target = await checked('https://' + req.url); } catch { socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return; }
+    const { url: u, address } = target;
+    const up = net.connect(Number(u.port) || 443, address || bare(u.hostname), () => {
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length) up.write(head);
       up.pipe(socket); socket.pipe(up);
@@ -91,13 +110,16 @@ function startFilteringProxy(assertPublic) {
  * Renders a validated public HTTP(S) page using headless Edge/Chrome and returns its DOM HTML string.
  * Returns null cleanly if no local browser is installed or rendering fails/times out.
  */
-async function fetchRenderedHtml(url, { timeoutMs = 16000, budgetMs = 4500, assertPublic } = {}) {
+async function fetchRenderedHtml(url, { timeoutMs = 16000, budgetMs = 4500, assertPublic, resolvePublic } = {}) {
   const bin = findBrowser();
   if (!bin) return null;
-  if (typeof assertPublic === 'function') await assertPublic(url);
+  if (typeof resolvePublic === 'function') await resolvePublic(url);
+  else if (typeof assertPublic === 'function') await assertPublic(url);
 
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sis-headless-'));
-  const proxy = typeof assertPublic === 'function' ? await startFilteringProxy(assertPublic) : null;
+  const proxy = (typeof assertPublic === 'function' || typeof resolvePublic === 'function')
+    ? await startFilteringProxy(assertPublic, resolvePublic)
+    : null;
   try {
     const args = [
       '--headless=new',

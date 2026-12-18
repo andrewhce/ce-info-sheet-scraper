@@ -60,7 +60,7 @@ const CODE = [
   ['Ask page: the AI assistant (reads only)', [
     ['src/agent/index.js', 'The assistant behind the Ask page: conversations, settings, memory, and persisted sessions.'],
     ['src/agent/agent.js', 'One question: streams AI responses, runs read-only tools, hands results back, and stops at limits.'],
-    ['src/agent/tools.js', 'Nine read-only and button-proposal tools (school lookup, cached page search, schedule check, exports).'],
+    ['src/agent/tools.js', 'Eleven read-only and button-proposal tools (school lookup, cached page search, schedule check, exports).'],
     ['src/agent/providers.js', 'The two AI services it can use: Claude (streaming + caching) and Groq (for trying the page out).'],
     ['src/agent/prompt.js', 'The standing school-only instructions, prompt injection filters, and memory parser.'],
     ['src/agent/scope-guard.js', 'Fast secondary AI scope gate for ambiguous or disguised non-school prompts.'],
@@ -135,9 +135,10 @@ function trustPriors() {
 /** opts.noSheet: leave out everything that came from the workbook's own school tabs. */
 function compareSchool(id, tabIndex = 0, opts) {
   const noSheet = !!(opts && opts.noSheet);
-  const key = `${id}:${tabIndex}:${noSheet ? 1 : 0}:${statMtime(PATHS.template)}:${noSheet ? 0 : statMtime(path.join(PATHS.sheetDir, id + '.json'))}:${statMtime(path.join(PATHS.resultsDir, id + '.json'))}:${statMtime(verificationFile())}`;
+  const key = `${id}:${tabIndex}:${noSheet ? 1 : 0}`;
+  const sig = `${statMtime(PATHS.template)}:${noSheet ? 0 : statMtime(path.join(PATHS.sheetDir, id + '.json'))}:${statMtime(path.join(PATHS.resultsDir, id + '.json'))}:${statMtime(verificationFile())}`;
   const cached = cmpCache.get(key);
-  if (cached) return cached;
+  if (cached && cached.sig === sig) return cached.data;
 
   const template = getTemplate();
   const sheet = getSheet(id, opts);
@@ -163,7 +164,7 @@ function compareSchool(id, tabIndex = 0, opts) {
     rows.push(t ? { ...row, sheet: cells, scraped, portal, verdict, trust: t } : { ...row, sheet: cells, scraped, portal, verdict });
   }
   const out = { rows, counts, trustCounts, tab };
-  cmpCache.set(key, out);
+  cmpCache.set(key, { sig, data: out });
   return out;
 }
 

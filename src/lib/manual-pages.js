@@ -19,6 +19,7 @@ const { diffFields } = require('./changes');
 
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 const MAX_FILES = 60;
+const MAX_TOTAL_BYTES = 150 * 1024 * 1024;
 const MIN_TEXT = 150;     // fewer characters than this means the page had not finished loading when it was saved
 
 class ManualPagesError extends Error {}
@@ -182,10 +183,19 @@ async function build({ school, schools, now = new Date() }) {
   const entries = loadIndex(key);
   if (!entries.length) throw new ManualPagesError('Add at least one saved page first.');
   const records = [];
+  let totalBytes = 0;
   for (const e of entries) {
-    try { records.push(await recordFromBytes(fs.readFileSync(path.join(dirFor(key), e.file)), e.kind, e.url, e.name, e.addedAt)); } catch { /* a damaged file is left out */ }
+    const filePath = path.join(dirFor(key), e.file);
+    let st;
+    try { st = fs.statSync(filePath); } catch { continue; }
+    totalBytes += st.size;
+    if (totalBytes > MAX_TOTAL_BYTES) throw new ManualPagesError('The saved pages add up to more than 150 MB. Remove some older pages before reading them.');
+    try {
+      const rec = await recordFromBytes(fs.readFileSync(filePath), e.kind, e.url, e.name, e.addedAt);
+      delete rec._html;   // free raw HTML right away instead of holding all 60 pages in RAM
+      records.push(rec);
+    } catch { /* a damaged file is left out */ }
   }
-  records.forEach((r) => { delete r._html; });
   const crawl = crawlFromPages(school.website, records);
   if (crawl.status !== 'ok') throw new ManualPagesError(crawl.detail || 'The saved pages could not be read.');
 

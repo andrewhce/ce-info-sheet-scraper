@@ -5,6 +5,8 @@
 //   - keeps a local cache so re-runs and sibling divisions do not re-download pages
 //   - when a site refuses automated access it is reported as "blocked", never worked around
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
@@ -75,8 +77,8 @@ function isPrivateIp(rawIp) {
   return false;
 }
 
-/** Rejects non-HTTP(S), localhost/.local/.internal hostnames, and private/metadata IP targets before fetching. */
-async function assertPublicUrl(rawUrl, dnsLookup = dns.lookup) {
+/** Rejects non-HTTP(S), localhost/.local/.internal hostnames, and private/metadata IP targets; returns { url, address, family }. */
+async function resolvePublicUrl(rawUrl, dnsLookup = dns.lookup) {
   let u;
   try { u = new URL(rawUrl); } catch { throw ssrfError('blocked invalid URL'); }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw ssrfError('blocked non-HTTP URL');
@@ -84,17 +86,82 @@ async function assertPublicUrl(rawUrl, dnsLookup = dns.lookup) {
   if (!host || BLOCKED_HOSTS.has(host) || BLOCKED_TLDS.some((sfx) => host.endsWith(sfx))) {
     throw ssrfError(`blocked internal host (${host || 'empty'})`);
   }
-  if (net.isIP(host)) {
+  const family = net.isIP(host);
+  if (family) {
     if (isPrivateIp(host)) throw ssrfError(`blocked private IP (${host})`);
-    return u;
+    return { url: u, address: host, family };
   }
   const records = await dnsLookup(host, { all: true });
   const list = Array.isArray(records) ? records : records ? [records] : [];
+  let chosen = null;
   for (const rec of list) {
     const addr = rec && (rec.address || rec);
-    if (addr && isPrivateIp(addr)) throw ssrfError(`blocked private IP resolution (${host} -> ${addr})`);
+    if (!addr) continue;
+    if (isPrivateIp(addr)) throw ssrfError(`blocked private IP resolution (${host} -> ${addr})`);
+    if (!chosen) chosen = { address: addr, family: (rec && rec.family) || net.isIP(addr) || 4 };
   }
-  return u;
+  return { url: u, address: chosen ? chosen.address : null, family: chosen ? chosen.family : 4 };
+}
+
+/** Rejects non-HTTP(S), localhost/.local/.internal hostnames, and private/metadata IP targets before fetching. */
+async function assertPublicUrl(rawUrl, dnsLookup = dns.lookup) {
+  return (await resolvePublicUrl(rawUrl, dnsLookup)).url;
+}
+
+/** HTTP/HTTPS GET pinned to the already-validated DNS address so a second lookup cannot rebind to a private IP. */
+function pinnedGet(resolved, { headers, signal }) {
+  const { url: u, address, family } = resolved;
+  const mod = u.protocol === 'https:' ? https : http;
+  const bareHost = u.hostname.replace(/^\[|\]$/g, '');
+  return new Promise((resolve, reject) => {
+    const opts = {
+      protocol: u.protocol,
+      hostname: bareHost,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers,
+      signal,
+      ...(u.protocol === 'https:' ? { servername: net.isIP(bareHost) ? undefined : bareHost } : {}),
+      ...(address ? { lookup: (_h, lopts, cb) => (lopts && lopts.all ? cb(null, [{ address, family }]) : cb(null, address, family)) } : {}),
+    };
+    const req = mod.request(opts, (inRes) => {
+      inRes.on('error', () => {});
+      inRes.cancel = async () => { inRes.destroy(); };
+      resolve({
+        status: inRes.statusCode || 0,
+        url: u.toString(),
+        headers: {
+          get: (name) => {
+            const v = inRes.headers[String(name).toLowerCase()];
+            return Array.isArray(v) ? v.join(', ') : v || null;
+          },
+        },
+        body: inRes,
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// Cap concurrent PDF parses across the whole scraper process so 12 parallel sites cannot run 48 CPU-heavy parses at once.
+const MAX_CONCURRENT_PDFS = 2;
+let activePdfs = 0;
+const pdfWaiters = [];
+function withPdfSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      activePdfs++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        activePdfs--;
+        const next = pdfWaiters.shift();
+        if (next) next();
+      });
+    };
+    if (activePdfs < MAX_CONCURRENT_PDFS) run();
+    else pdfWaiters.push(run);
+  });
 }
 
 function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -142,7 +209,10 @@ class Fetcher {
     this.dnsLookup = opts.dnsLookup || dns.lookup;
     this.fetchImpl = opts.fetch || fetch;
     this.headlessFallback = opts.headlessFallback !== false && this.c.headlessFallback !== false;
-    this.renderHtml = opts.renderHtml || ((u) => fetchRenderedHtml(u, { assertPublic: (x) => assertPublicUrl(x, this.dnsLookup) }));
+    this.renderHtml = opts.renderHtml || ((u) => fetchRenderedHtml(u, {
+      assertPublic: (x) => assertPublicUrl(x, this.dnsLookup),
+      resolvePublic: (x) => resolvePublicUrl(x, this.dnsLookup),
+    }));
     this.agentToken = this.c.userAgent.split('/')[0].toLowerCase();
     this.chains = new Map();
     this.lastHit = new Map();
@@ -185,15 +255,15 @@ class Fetcher {
     let curUrl = url;
     try {
       for (let hops = 0; hops <= MAX_REDIRECTS; hops++) {
-        await assertPublicUrl(curUrl, this.dnsLookup);
-        const res = await this.fetchImpl(curUrl, {
-          redirect: 'manual', signal: ctrl.signal,
-          headers: {
-            'User-Agent': this.c.userAgent,
-            'Accept': 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.5',
-            'Accept-Language': 'en-US,en;q=0.8',
-          },
-        });
+        const resolved = await resolvePublicUrl(curUrl, this.dnsLookup);
+        const reqHeaders = {
+          'User-Agent': this.c.userAgent,
+          'Accept': 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.5',
+          'Accept-Language': 'en-US,en;q=0.8',
+        };
+        const res = this.fetchImpl === fetch
+          ? await pinnedGet(resolved, { headers: reqHeaders, signal: ctrl.signal })
+          : await this.fetchImpl(curUrl, { redirect: 'manual', signal: ctrl.signal, headers: reqHeaders });
         const loc = res.headers && res.headers.get ? res.headers.get('location') : null;
         if (REDIRECT_STATUSES.has(res.status) && loc) {
           if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
@@ -208,7 +278,11 @@ class Fetcher {
         const retryAfterRaw = res.headers && res.headers.get ? res.headers.get('retry-after') : null;
         const retryAfterSec = retryAfterRaw != null && retryAfterRaw !== '' ? Number(retryAfterRaw) : NaN;
         const out = { status: res.status, finalUrl, type, isPdf, retryAfterSec };
-        if (Number((res.headers && res.headers.get && res.headers.get('content-length')) || 0) > cap) { ctrl.abort(); return { ...out, tooBig: true }; }
+        if (Number((res.headers && res.headers.get && res.headers.get('content-length')) || 0) > cap) {
+          if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
+          ctrl.abort();
+          return { ...out, tooBig: true };
+        }
         const chunks = [];
         let size = 0;
         if (res.body) {
@@ -298,18 +372,20 @@ class Fetcher {
     if (r.error) rec = { ...base, error: r.error };
     else if (r.tooBig) rec = { ...base, finalUrl: r.finalUrl, status: r.status, error: 'file too large, skipped' };
     else if (r.isPdf && r.status === 200) {
-      let timer;
       try {
         const pdfParse = require('pdf-parse/lib/pdf-parse.js');
-        const data = await Promise.race([
-          pdfParse(r.body, { max: 12 }),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('PDF took too long to read')), 45000); }),
-        ]);
-        clearTimeout(timer);
+        const data = await withPdfSlot(async () => {
+          let timer;
+          try {
+            return await Promise.race([
+              pdfParse(r.body, { max: 12 }),
+              new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('PDF took too long to read')), 45000); }),
+            ]);
+          } finally { clearTimeout(timer); }
+        });
         rec = { ...base, finalUrl: r.finalUrl, status: 200, kind: 'pdf', ok: true, ...parsePdfText(data.text) };
         rec.title = (data.info && data.info.Title) || '';
       } catch (e) {
-        clearTimeout(timer);
         rec = { ...base, finalUrl: r.finalUrl, status: 200, kind: 'pdf', error: 'could not read PDF: ' + e.message };
       }
     } else if (r.type && !/html|xml|text/.test(r.type) && r.status === 200) {
@@ -350,4 +426,4 @@ class Fetcher {
   }
 }
 
-module.exports = { Fetcher, parseRobots, robotsAllows, isPrivateIp, assertPublicUrl, BLOCK_MARKERS };
+module.exports = { Fetcher, parseRobots, robotsAllows, isPrivateIp, assertPublicUrl, resolvePublicUrl, BLOCK_MARKERS };

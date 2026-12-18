@@ -87,7 +87,7 @@ async function importPackage(buffer, { resultsDir = PATHS.resultsDir, knownIds =
     if (!size || size > MAX_FILE) { summary.invalid++; continue; }
     let text;
     try { text = await readCapped(entry, MAX_FILE); } catch { summary.invalid++; continue; }      // real bytes, not the header's claim
-    total += text.length;
+    total += Buffer.byteLength(text, 'utf8');
     if (total > MAX_TOTAL) throw new ShareError('That file unpacks to far more than expected, so it was not used.');
     let r;
     try { r = JSON.parse(text); } catch { summary.invalid++; continue; }
@@ -95,9 +95,11 @@ async function importPackage(buffer, { resultsDir = PATHS.resultsDir, knownIds =
     if (knownIds && !knownIds.has(id)) { summary.unknown++; if (summary.unknownNames.length < 8) summary.unknownNames.push(r.name); continue; }
     const target = path.join(resultsDir, id + '.json');
     const local = readJson(target);
+    const inMs = Date.parse(r.scrapedAt);
+    const localMs = local && local.scrapedAt ? Date.parse(local.scrapedAt) : NaN;
     if (!local) { writeJson(target, r); summary.added++; }
-    else if (r.scrapedAt === local.scrapedAt) summary.same++;
-    else if (r.scrapedAt > local.scrapedAt) { writeJson(target, r); summary.updated++; }
+    else if (!Number.isNaN(localMs) && inMs === localMs) summary.same++;
+    else if (Number.isNaN(localMs) || inMs > localMs) { writeJson(target, r); summary.updated++; }
     else summary.keptNewer++;
   }
   return { ...summary, from: { by: manifest.by || null, createdAt: manifest.createdAt || null, schools: manifest.schools || null } };

@@ -2,6 +2,7 @@
 // Local dashboard for the School Information Sheet scraper.
 // Serves on this computer only (127.0.0.1). Start it with:  node src/server.js
 // then open http://localhost:4477
+const crypto = require('crypto');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -198,44 +199,82 @@ function readBody(req) {
   });
 }
 
+let importBusy = false;
+let manualBuildBusy = false;
+
+/** Reads a raw upload body up to `maxBytes`; answers 413 immediately and drops the connection if exceeded. Returns null when already answered. */
+async function readRawCapped(req, res, maxBytes, label) {
+  const chunks = [];
+  let size = 0, tooBig = false;
+  await new Promise((resolve, reject) => {
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) { tooBig = true; chunks.length = 0; req.pause(); resolve(); }
+      else chunks.push(c);
+    });
+    req.on('end', resolve);
+    req.on('error', reject);
+  }).catch(() => { tooBig = null; });
+  if (tooBig === null) { send(res, 400, { error: 'The upload was interrupted. Please try again.' }); return null; }
+  if (tooBig) {
+    res.once('finish', () => req.destroy());
+    res.setHeader('Connection', 'close');
+    send(res, 413, { error: `That file is bigger than ${label}.` });
+    return null;
+  }
+  return Buffer.concat(chunks);
+}
+
 /**
  * The dashboard sends the chosen .xlsx as the raw request body. It is checked, saved as data/workbook.xlsx
- * and imported. If the import fails, the previous file (if any) is put back.
+ * and imported under a lock so concurrent uploads or imports cannot interleave. If the import fails, the previous file (if any) is put back.
  */
 async function receiveWorkbook(req, res) {
   if ((job && job.running) || externalRun()) { req.resume(); return send(res, 409, { error: 'Wait for the running scrape to finish first.' }); }
-  fs.mkdirSync(PATHS.data, { recursive: true });
-  const part = PATHS.workbook + '.part';
-  const MAX = 150 * 1024 * 1024;
-  let size = 0;
-  const limit = new Transform({ transform(chunk, enc, cb) { size += chunk.length; cb(size > MAX ? new Error('too large') : null, chunk); } });
-  try { await pipeline(req, limit, fs.createWriteStream(part)); } catch (e) {
-    fs.rmSync(part, { force: true });
-    return send(res, e.message === 'too large' ? 413 : 400, { error: e.message === 'too large' ? 'That file is bigger than 150 MB.' : 'The upload was interrupted. Please try again.' });
-  }
-  const head = Buffer.alloc(4);
-  const fd = fs.openSync(part, 'r');
-  const n = fs.readSync(fd, head, 0, 4, 0);
-  fs.closeSync(fd);
-  if (n < 4 || head.toString('hex') !== '504b0304') { // every .xlsx is a zip file
-    fs.rmSync(part, { force: true });
-    return send(res, 400, { error: 'That does not look like an Excel (.xlsx) file. In Google Sheets use File, Download, Microsoft Excel (.xlsx).' });
-  }
-  const previous = PATHS.workbook + '.previous';
-  const hadOld = fs.existsSync(PATHS.workbook);
-  if (hadOld) fs.copyFileSync(PATHS.workbook, previous);
-  fs.renameSync(part, PATHS.workbook);
+  if (importBusy) { req.resume(); return send(res, 409, { error: 'Another sheet import is already running. Wait for it to finish.' }); }
+  importBusy = true;
+  const tag = crypto.randomBytes(6).toString('hex');
+  const part = `${PATHS.workbook}.${tag}.part`;
+  const previous = `${PATHS.workbook}.${tag}.previous`;
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, [path.join(PATHS.src, 'import-workbook.js'), PATHS.workbook], { cwd: PATHS.root, maxBuffer: 4e6, windowsHide: true, timeout: 300000 });
-    data.clearCache();
+    fs.mkdirSync(PATHS.data, { recursive: true });
+    const MAX = 150 * 1024 * 1024;
+    let size = 0;
+    const limit = new Transform({ transform(chunk, enc, cb) { size += chunk.length; cb(size > MAX ? new Error('too large') : null, chunk); } });
+    try { await pipeline(req, limit, fs.createWriteStream(part)); } catch (e) {
+      fs.rmSync(part, { force: true });
+      return send(res, e.message === 'too large' ? 413 : 400, { error: e.message === 'too large' ? 'That file is bigger than 150 MB.' : 'The upload was interrupted. Please try again.' });
+    }
+    const head = Buffer.alloc(4);
+    const fd = fs.openSync(part, 'r');
+    const n = fs.readSync(fd, head, 0, 4, 0);
+    fs.closeSync(fd);
+    if (n < 4 || head.toString('hex') !== '504b0304') { // every .xlsx is a zip file
+      fs.rmSync(part, { force: true });
+      return send(res, 400, { error: 'That does not look like an Excel (.xlsx) file. In Google Sheets use File, Download, Microsoft Excel (.xlsx).' });
+    }
+    const hadOld = fs.existsSync(PATHS.workbook);
+    if (hadOld) fs.copyFileSync(PATHS.workbook, previous);
+    fs.renameSync(part, PATHS.workbook);
+    try {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ['--max-old-space-size=512', path.join(PATHS.src, 'import-workbook.js'), PATHS.workbook],
+        { cwd: PATHS.root, maxBuffer: 4e6, windowsHide: true, timeout: 180000 },
+      );
+      data.clearCache();
+      return send(res, 200, { ok: true, output: stdout.split('\n').slice(0, 14).join('\n') });
+    } catch (e) {
+      if (hadOld && fs.existsSync(previous)) fs.copyFileSync(previous, PATHS.workbook);
+      else fs.rmSync(PATHS.workbook, { force: true });
+      data.clearCache();
+      const why = String(e.stderr || e.message).split('\n').filter(Boolean).slice(0, 3).join(' ');
+      return send(res, 422, { error: 'That file could not be used as the School Information Sheet. ' + why });
+    }
+  } finally {
+    fs.rmSync(part, { force: true });
     fs.rmSync(previous, { force: true });
-    return send(res, 200, { ok: true, output: stdout.split('\n').slice(0, 14).join('\n') });
-  } catch (e) {
-    if (hadOld) fs.copyFileSync(previous, PATHS.workbook); else fs.rmSync(PATHS.workbook, { force: true });
-    fs.rmSync(previous, { force: true });
-    data.clearCache();
-    const why = String(e.stderr || e.message).split('\n').filter(Boolean).slice(0, 3).join(' ');
-    return send(res, 422, { error: 'That file could not be used as the School Information Sheet. ' + why });
+    importBusy = false;
   }
 }
 
@@ -249,18 +288,11 @@ function schoolById(id) {
 
 /** One page the person saved from the school's website arrives as the raw request body (see lib/manual-pages.js). */
 async function receiveSavedPage(req, res, user, url) {
-  const MAX = manualPages.MAX_FILE_BYTES;
-  const chunks = [];
-  let size = 0, tooBig = false;
-  await new Promise((resolve, reject) => {
-    req.on('data', (c) => { size += c.length; if (size > MAX) tooBig = true; else chunks.push(c); });
-    req.on('end', resolve); req.on('error', reject);
-  }).catch(() => { tooBig = null; });
-  if (tooBig === null) return send(res, 400, { error: 'The upload was interrupted. Please try again.' });
-  if (tooBig) return send(res, 413, { error: 'That file is bigger than 15 MB.' });
+  const bytes = await readRawCapped(req, res, manualPages.MAX_FILE_BYTES, '15 MB');
+  if (!bytes) return;
   try {
     const school = schoolById(url.searchParams.get('school'));
-    const entry = await manualPages.addFile({ school, name: url.searchParams.get('name') || 'page', bytes: Buffer.concat(chunks), url: url.searchParams.get('page') || '' });
+    const entry = await manualPages.addFile({ school, name: url.searchParams.get('name') || 'page', bytes, url: url.searchParams.get('page') || '' });
     audit(user, `added a saved page for ${school.name}: ${entry.name}`);
     return send(res, 200, entry);
   } catch (e) {
@@ -271,16 +303,10 @@ async function receiveSavedPage(req, res, user, url) {
 
 /** A page saved from Ravenna, Niche or a review site arrives as the raw request body. `auto=1` finds the school from the page itself. */
 async function receiveSourcePage(req, res, user, url) {
-  const chunks = [];
-  let size = 0, tooBig = false;
-  await new Promise((resolve, reject) => {
-    req.on('data', (c) => { size += c.length; if (size > sources.MAX_FILE_BYTES) tooBig = true; else chunks.push(c); });
-    req.on('end', resolve); req.on('error', reject);
-  }).catch(() => { tooBig = null; });
-  if (tooBig === null) return send(res, 400, { error: 'The upload was interrupted. Please try again.' });
-  if (tooBig) return send(res, 413, { error: 'That file is bigger than 15 MB.' });
+  const bytes = await readRawCapped(req, res, sources.MAX_FILE_BYTES, '15 MB');
+  if (!bytes) return;
   const q = url.searchParams;
-  const bytes = Buffer.concat(chunks), source = q.get('source') || '', name = q.get('name') || 'page';
+  const source = q.get('source') || '', name = q.get('name') || 'page';
   try {
     const list = data.getSchools();
     if (!list) throw new sources.SourcePagesError('Load your School Information Sheet first.', 400);
@@ -305,20 +331,13 @@ async function receiveSourcePage(req, res, user, url) {
 }
 
 async function receiveResults(req, res, user) {
-  const MAX = 100 * 1024 * 1024;
-  const chunks = [];
-  let size = 0, tooBig = false;
-  await new Promise((resolve, reject) => {
-    req.on('data', (c) => { size += c.length; if (size > MAX) { tooBig = true; chunks.length = 0; req.pause(); resolve(); } else chunks.push(c); });
-    req.on('end', resolve); req.on('error', reject);
-  }).catch(() => { tooBig = null; });
-  if (tooBig === null) return send(res, 400, { error: 'The upload was interrupted. Please try again.' });
-  if (tooBig) { res.once('finish', () => req.destroy()); res.setHeader('Connection', 'close'); return send(res, 413, { error: 'That file is bigger than 100 MB.' }); }      // stop reading at once: a slow sender must not hold the connection
+  const bytes = await readRawCapped(req, res, 100 * 1024 * 1024, '100 MB');
+  if (!bytes) return;
   if ((job && job.running) || externalRun()) return send(res, 409, { error: 'Wait for the running scrape to finish first.' });
   const list = data.getSchools();
   if (!list) return send(res, 400, { error: 'Load your School Information Sheet first, so the results can be matched to your schools.' });
   try {
-    const summary = await resultsPackage.importPackage(Buffer.concat(chunks), { knownIds: new Set(list.schools.map((s) => s.id)) });
+    const summary = await resultsPackage.importPackage(bytes, { knownIds: new Set(list.schools.map((s) => s.id)) });
     data.clearCache();
     audit(user, `added a teammate's results: ${summary.added} new, ${summary.updated} newer`);
     return send(res, 200, { ok: true, ...summary });
@@ -354,7 +373,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       // ---- one school at a time, without loading the whole sheet again ----
       if (p === '/api/schools/add' || p === '/api/schools/remove') {
-        if ((job && job.running) || externalRun()) return send(res, 409, { error: 'Wait for the running check to finish first.' });
+        if ((job && job.running) || externalRun() || importBusy) return send(res, 409, { error: 'Wait for the running check or sheet import to finish first.' });
         try {
           if (p === '/api/schools/add') {
             const school = schoolList.addSchool(body);
@@ -392,10 +411,14 @@ const server = http.createServer(async (req, res) => {
           const school = schoolById(body.school);
           if (p === '/api/manual-pages/remove') { manualPages.remove(school, body.id); audit(user, `removed a saved page for ${school.name}`); return send(res, 200, manualPages.list(school)); }
           if ((job && job.running) || externalRun()) return send(res, 409, { error: 'Wait for the running check to finish first.' });
-          const out = await manualPages.build({ school, schools: data.getSchools().schools });
-          data.clearCache();
-          audit(user, `read ${out.pages} saved pages for ${school.name} (${out.schools.length} school${out.schools.length === 1 ? '' : 's'})`);
-          return send(res, 200, out);
+          if (manualBuildBusy) return send(res, 409, { error: 'Saved pages are already being read. Wait for that to finish.' });
+          manualBuildBusy = true;
+          try {
+            const out = await manualPages.build({ school, schools: data.getSchools().schools });
+            data.clearCache();
+            audit(user, `read ${out.pages} saved pages for ${school.name} (${out.schools.length} school${out.schools.length === 1 ? '' : 's'})`);
+            return send(res, 200, out);
+          } finally { manualBuildBusy = false; }
         } catch (e) {
           if (e instanceof manualPages.ManualPagesError) return send(res, 422, { error: e.message });
           throw e;
@@ -498,10 +521,18 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/import') {
         if ((job && job.running) || externalRun()) return send(res, 409, { error: 'Wait for the running scrape to finish first.' });
-        return execFile(process.execPath, [path.join(PATHS.src, 'import-workbook.js')], { cwd: PATHS.root, maxBuffer: 4e6, windowsHide: true }, (err, stdout, stderr) => {
-          data.clearCache();
-          send(res, err ? 500 : 200, { ok: !err, output: (stdout || '') + (stderr || '') });
-        });
+        if (importBusy) return send(res, 409, { error: 'Another sheet import is already running. Wait for it to finish.' });
+        importBusy = true;
+        return execFile(
+          process.execPath,
+          ['--max-old-space-size=512', path.join(PATHS.src, 'import-workbook.js')],
+          { cwd: PATHS.root, maxBuffer: 4e6, windowsHide: true, timeout: 180000 },
+          (err, stdout, stderr) => {
+            importBusy = false;
+            data.clearCache();
+            send(res, err ? 500 : 200, { ok: !err, output: (stdout || '') + (stderr || '') });
+          },
+        );
       }
       // ---- Google Sheet export ----
       if (p === '/api/export-config') {
@@ -741,7 +772,13 @@ if (startupProblems.length) {
   console.error('The program cannot start:\n - ' + startupProblems.join('\n - ') + '\nSee docs/ONLINE-SETUP.md.');
   process.exit(1);
 }
-if (!auth.loopbackOnly) fs.rmSync(path.join(PATHS.data, 'run.lock'), { force: true });   // a freshly started server has no scrape running
+if (!auth.loopbackOnly) {
+  const lockFile = path.join(PATHS.data, 'run.lock');
+  const l = readJson(lockFile);
+  let alive = false;
+  if (l && l.pid) { try { process.kill(l.pid, 0); alive = Date.now() - l.startedAt < 36 * 3600e3; } catch { alive = false; } }
+  if (!alive) fs.rmSync(lockFile, { force: true });   // only clear stale locks whose PID is no longer running
+}
 function tickSchedule() {
   try {
     const st = scheduler.load();
