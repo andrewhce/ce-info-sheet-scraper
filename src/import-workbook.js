@@ -275,9 +275,9 @@ async function main() {
   const hadSheet = fs.existsSync(PATHS.sheetDir);
   const hadTemplate = fs.existsSync(PATHS.template);
   const hadSchools = fs.existsSync(PATHS.schools);
-  let swappedSheet = false, swappedTemplate = false, swappedSchools = false;
+  let movedOldSheet = false, swappedSheet = false, swappedTemplate = false, swappedSchools = false;
   try {
-    if (hadSheet) fs.renameSync(PATHS.sheetDir, backupSheetDir);
+    if (hadSheet) { fs.renameSync(PATHS.sheetDir, backupSheetDir); movedOldSheet = true; }
     fs.renameSync(stageSheetDir, PATHS.sheetDir);
     swappedSheet = true;
     if (hadTemplate) fs.copyFileSync(PATHS.template, backupTemplate);
@@ -291,6 +291,8 @@ async function main() {
     if (swappedSheet) {
       fs.rmSync(PATHS.sheetDir, { recursive: true, force: true });
       if (hadSheet && fs.existsSync(backupSheetDir)) fs.renameSync(backupSheetDir, PATHS.sheetDir);
+    } else if (movedOldSheet && fs.existsSync(backupSheetDir)) {
+      fs.renameSync(backupSheetDir, PATHS.sheetDir);
     }
     if (swappedTemplate) {
       if (hadTemplate && fs.existsSync(backupTemplate)) fs.renameSync(backupTemplate, PATHS.template);
@@ -306,23 +308,23 @@ async function main() {
     fs.rmSync(backupTemplate, { force: true });
     fs.rmSync(backupSchools, { force: true });
   }
-  if (withAdded.kept) console.log(`Schools added by hand and kept: ${withAdded.kept}`);
+    if (withAdded.kept) console.log(`Schools added by hand and kept: ${withAdded.kept}`);
+
+    const noTab = schools.filter((s) => !s.tabs.length);
+    const orphan = tabs.filter((t) => !t.school);
+    const soft = tabs.filter((t) => t.school && t.how !== 'exact');
+    console.log(`Template rows: ${rows.length} (${rows.filter((r) => r.kind === 'field').length} fields)`);
+    console.log(`Schools in "${cfg.listTab}": ${schools.length}  | with website: ${schools.filter((s) => s.website).length}`);
+    console.log(`Existing tabs matched: ${tabs.length - orphan.length} of ${tabs.length}`);
+    if (migrated.length) console.log('\nPreserved scrape results for renamed schools:\n' + migrated.map((m) => '  ' + m).join('\n'));
+    if (soft.length) console.log('\nMatched by something other than the exact title:\n' + soft.map((t) => `  ${t.title} -> ${t.school.name}  (${t.how})`).join('\n'));
+    if (noTab.length) console.log('\nSchools with no tab yet:\n' + noTab.map((s) => '  ' + s.name).join('\n'));
+    if (orphan.length) console.log('\nTabs not in the list (ignored):\n' + orphan.map((t) => `  ${t.title}  [B1: ${t.b1}]`).join('\n'));
+    const noRule = rows.filter((r) => r.kind === 'field' && !r.hasRule);
+    if (noRule.length) console.log('\nTemplate rows with no scraping rule: ' + noRule.map((r) => r.label).join(' ; '));
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
   }
-
-  const noTab = schools.filter((s) => !s.tabs.length);
-  const orphan = tabs.filter((t) => !t.school);
-  const soft = tabs.filter((t) => t.school && t.how !== 'exact');
-  console.log(`Template rows: ${rows.length} (${rows.filter((r) => r.kind === 'field').length} fields)`);
-  console.log(`Schools in "${cfg.listTab}": ${schools.length}  | with website: ${schools.filter((s) => s.website).length}`);
-  console.log(`Existing tabs matched: ${tabs.length - orphan.length} of ${tabs.length}`);
-  if (migrated.length) console.log('\nPreserved scrape results for renamed schools:\n' + migrated.map((m) => '  ' + m).join('\n'));
-  if (soft.length) console.log('\nMatched by something other than the exact title:\n' + soft.map((t) => `  ${t.title} -> ${t.school.name}  (${t.how})`).join('\n'));
-  if (noTab.length) console.log('\nSchools with no tab yet:\n' + noTab.map((s) => '  ' + s.name).join('\n'));
-  if (orphan.length) console.log('\nTabs not in the list (ignored):\n' + orphan.map((t) => `  ${t.title}  [B1: ${t.b1}]`).join('\n'));
-  const noRule = rows.filter((r) => r.kind === 'field' && !r.hasRule);
-  if (noRule.length) console.log('\nTemplate rows with no scraping rule: ' + noRule.map((r) => r.label).join(' ; '));
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

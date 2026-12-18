@@ -2881,6 +2881,17 @@
       date: '2026-12-18',
       tag: 'Latest',
       tone: 'ok',
+      title: 'Workbook import crash fix',
+      ref: 'hotfix',
+      items: [
+        ['Fixed sheet upload error: ', 'Moved the import summary inside the staging block in src/import-workbook.js so loading a School Information Sheet no longer throws "schools is not defined" after saving.'],
+        ['Rollback hardening: ', 'Restores the previous sheet folder if renaming the staged folder into place fails, and adds an end-to-end workbook import regression test.'],
+      ],
+    },
+    {
+      date: '2026-12-18',
+      tag: 'Updates',
+      tone: 'info',
       title: 'Reliability, security, and performance updates',
       ref: 'b4baedc',
       items: [

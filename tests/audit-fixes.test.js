@@ -13,6 +13,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const JSZip = require('jszip');
+const ExcelJS = require('exceljs');
 
 process.env.SESSION_SECRET = 'audit-test-session-secret-audit-test-0123456789';
 process.env.PUBLIC_URL = 'https://audit.example.test';
@@ -102,7 +103,7 @@ const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () =
     // ------------------------------------------------------------------------------------------ 1. the filtering proxy
     const hitsO = [];
     const origin = http.createServer((req, res) => { hitsO.push(req.url); res.end('hello from the public stand-in'); });
-    const echo = net.createServer((s) => s.on('data', (d) => s.write(d)));
+    const echo = net.createServer((s) => { s.on('error', () => {}); s.on('data', (d) => s.write(d)); });
     const portO = await listen(origin), portE = await listen(echo);
     const allow = async (url) => { const u = new URL(url); if (u.port !== String(portO) && u.port !== String(portE)) throw new Error('blocked ' + u.host); return u; };
     const proxy = await startFilteringProxy(allow);
@@ -288,6 +289,34 @@ const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () =
     assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(slData, 'exports.json'), 'utf8'))), ['keep-school']);
     assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(slData, 'verification.json'), 'utf8')).checks), ['keep-school|tuition']);
     ok('removeSchool cleans removed school entries from exports.json and verification.json');
+
+    // import-workbook.js end-to-end staging, summary output, and cleanup
+    const impData = path.join(tmp, 'imp-data');
+    const impFile = path.join(tmp, 'mini-sheet.xlsx');
+    const miniWb = new ExcelJS.Workbook();
+    const tws = miniWb.addWorksheet('Master Template');
+    tws.getCell(1, 1).value = 'Tuition';
+    tws.getCell(2, 1).value = 'Grades';
+    const lws = miniWb.addWorksheet('PSTP Schools');
+    lws.getRow(1).values = ['Tier', 'School', 'Region', 'Website'];
+    lws.getRow(2).values = [1, 'Example School', 'CA', 'https://example.edu'];
+    const sws = miniWb.addWorksheet('Example School');
+    sws.getCell(1, 2).value = 'Example School';
+    sws.getCell(1, 3).value = 'https://example.edu';
+    sws.getCell(2, 1).value = 'Tuition';
+    sws.getCell(2, 2).value = '$50,000';
+    await miniWb.xlsx.writeFile(impFile);
+    let impOut = '', impErr = '';
+    const impProc = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'import-workbook.js'), impFile], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: impData } });
+    impProc.stdout.on('data', (d) => { impOut += d; });
+    impProc.stderr.on('data', (d) => { impErr += d; });
+    const impCode = await new Promise((resolve) => impProc.on('exit', resolve));
+    assert.strictEqual(impCode, 0, 'import-workbook failed: ' + impErr + impOut);
+    assert.ok(impOut.includes('Schools in "PSTP Schools": 1'), 'summary line printed cleanly: ' + impOut);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(impData, 'schools.json'), 'utf8')).schools[0].id, 'example-school');
+    assert.ok(fs.existsSync(path.join(impData, 'template.json')) && fs.existsSync(path.join(impData, 'sheet', 'example-school.json')));
+    assert.deepStrictEqual(fs.readdirSync(impData).filter((f) => /\.import-stage-|\.bak-/.test(f)), [], 'no staging or backup leftovers');
+    ok('import-workbook.js imports atomically, prints its summary without scoping errors, and cleans up temp directories');
 
     console.log(`\n${passed} checks passed.`);
   } catch (e) {
