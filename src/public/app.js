@@ -2871,7 +2871,112 @@
         h('details', null, h('summary', null, 'How do I know the answer came from the right website?'), h('p', null, 'Under every answer, “From:” shows the page it was found on. Press “Show the words from the website” to see the exact sentence. If a school is marked “check link?”, the website in your sheet may belong to a different school, so fix the link first.')),
         h('details', null, h('summary', null, 'What is the “Ask” page?'), h('p', null, 'An optional AI assistant. You type a question in plain English, such as “Which Tier 1 schools have not been checked yet?”, and it answers from the saved results. You do not need it to use the rest of the dashboard.')),
         h('details', null, h('summary', null, 'What does “Check this website again” do?'), h('p', null, 'It reads that school’s website again and shows you anything that changed since the last time. It does not erase your ✓ Right and ✗ Wrong marks unless an answer has changed.')),
-        h('details', null, h('summary', null, 'Something looks wrong. Who do I tell?'), h('p', null, 'Press ✗ Wrong on the answer and type the right one if you know it. Then tell whoever looks after this dashboard. Those marks help them fix the problem.'))));
+        h('details', null, h('summary', null, 'Something looks wrong. Who do I tell?'), h('p', null, 'Press ✗ Wrong on the answer and type the right one if you know it. Then tell whoever looks after this dashboard. Those marks help them fix the problem.')),
+        h('details', null, h('summary', null, 'What changed recently in this dashboard?'), h('p', null, 'See the ', h('a', { href: '#/changelog' }, 'Changelog'), ' for a dated list of updates and fixes.'))));
+  }
+
+  // --------------------------------------------------------- changelog view ---
+  const CHANGELOG = [
+    {
+      date: '2026-12-18',
+      tag: 'Latest',
+      tone: 'ok',
+      title: 'Reliability, security, and performance updates',
+      ref: 'b4baedc',
+      items: [
+        ['Safer website fetching: ', 'Website downloads and the headless browser now pin connections to the checked public IP address (preventing DNS rebinding) and cancel upstream requests when closed.'],
+        ['Better school domain matching: ', 'Recognizes multi-part school domains such as k12.<state>.us, pvt.k12.<state>.us, *.sch.uk, and <state>.edu.au.'],
+        ['Safer sheet imports: ', 'Workbook imports stage template, sheet tabs, and school list files together and roll back automatically if anything fails, with locks so concurrent uploads cannot collide.'],
+        ['Keep previous good results: ', 'If a website times out, blocks access, or returns an error during a re-check, previously saved good answers are kept instead of overwritten.'],
+        ['Memory & upload caps: ', 'Added cumulative saved-page and workbook XML size limits, early 413 rejection on oversized raw uploads, and a global limit of 2 concurrent PDF parses.'],
+        ['Cleaner data & faster lookups: ', 'Removing a hand-added school cleans its export and spot-check entries; comparison and Ask monthly spend caches stay bounded and up to date; sensitive config/ledger files write atomically with owner-only permissions.'],
+        ['Atomic scrape lock: ', 'Prevents two checks from starting at the same time and ignores only stale/dead locks on startup.'],
+      ],
+    },
+    {
+      date: '2026-12-15',
+      tag: 'Fixes',
+      tone: 'info',
+      title: 'Bug audit fixes (8 findings)',
+      ref: '8c4b853',
+      items: [
+        ['Safer file saves: ', 'Every JSON save uses its own temporary file so simultaneous writes cannot corrupt data or leave stray files behind.'],
+        ['Session cookies: ', 'Malformed cookies are safely ignored instead of causing server errors.'],
+        ['Results zip safety: ', 'Teammate result archives are checked by real unpacked bytes (not header claims) and reject dates far in the future.'],
+        ['Scheduling & uploads: ', 'Fixed biweekly next-run spacing after a run, added a private-address filtering proxy for headless browser rendering, and refused oversized uploads immediately.'],
+      ],
+    },
+    {
+      date: '2026-11-25',
+      tag: 'Accuracy',
+      tone: 'info',
+      title: 'College enrollment reading fix',
+      ref: '4fb6280',
+      items: [
+        ['Better number matching: ', 'Acceptance rates are no longer mistaken for enrollment counts, and wrapped stat tiles keep their own numbers.'],
+      ],
+    },
+    {
+      date: '2026-11-19',
+      tag: 'Features',
+      tone: 'info',
+      title: 'Ask assistant, Ravenna, and Niche improvements',
+      ref: 'f5f291e',
+      items: [
+        ['Add a school from Ask: ', 'Ask can prepare a confirmation button to add a new school directly to the Schools list.'],
+        ['Lower Ask token usage: ', 'Checks saved dashboard data before searching the web, trims older tool results, and caps redundant lookups.'],
+        ['Ravenna & Niche support: ', 'Ravenna application steps save to their own Admissions Portal column; real saved Niche pages parse accurately alongside one-click save and add-a-school.'],
+      ],
+    },
+    {
+      date: '2026-11-18',
+      tag: 'Sign-in',
+      tone: 'info',
+      title: 'Persistent Google sign-in',
+      ref: 'f35caa3',
+      items: [
+        ['30-day cached sessions: ', 'Stay signed in across browser closes with automatic sliding renewal instead of signing in with Google every time.'],
+      ],
+    },
+    {
+      date: '2026-11-17',
+      tag: 'Features',
+      tone: 'mute',
+      title: 'Google Sheet setup, background jobs & saved pages',
+      ref: '4610c75',
+      items: [
+        ['Google Sheet script setup: ', 'Added step-by-step instructions and copyable script directly inside the dashboard.'],
+        ['Background jobs: ', 'Long website checks, sheet imports, and Ask replies keep running while you switch pages.'],
+        ['Admin controls & blocked sites: ', 'Restricted AI settings to the admin email on shared servers, added the color key, and added saved-page uploads for blocked websites.'],
+      ],
+    },
+    {
+      date: '2026-11-13',
+      tag: 'Release',
+      tone: 'mute',
+      title: 'Initial release',
+      ref: 'd29d8f3',
+      items: [
+        ['School Info Sheet dashboard: ', 'Website checker, comparison view, trust scoring, spot-checks, exports, and team sharing.'],
+      ],
+    },
+  ];
+
+  function viewChangelog() {
+    window.scrollTo(0, 0);
+    setKids(app,
+      h('div', { class: 'pagehead' },
+        h('div', { class: 'grow' },
+          h('h1', null, 'Changelog'),
+          h('p', null, 'What has been added, fixed, and improved in the School Info Sheet dashboard.'))),
+      CHANGELOG.map((entry) => h('section', { class: 'panel changelog-entry' },
+        h('div', { class: 'changelog-head' },
+          h('h2', null, entry.title),
+          h('span', { class: 'chip ' + entry.tone }, entry.tag),
+          h('span', { class: 'changelog-date' }, entry.date),
+          h('span', { class: 'mono muted' }, entry.ref)),
+        h('ul', { class: 'changelog-list' },
+          entry.items.map(([lead, body]) => h('li', null, h('strong', null, lead), body))))));
   }
 
   // ----------------------------------------------------------------- router ---
@@ -2890,7 +2995,7 @@
       S.view = view;
       for (const t of [...TASKS.values()]) if (t.hideOnView === view && t.state !== 'running') TASKS.delete(t.id);   // already seen on its own page
       drawTasks();   // a card meant for another page (such as Ask's) hides itself on that page
-      const TITLES = { start: 'Start here', run: 'Check websites', sources: 'Ravenna and other sources', ask: 'Ask', accuracy: 'Accuracy', review: 'To check', help: 'Help', script: 'Technical details', 'sheet-setup': 'Google Sheet setup' };
+      const TITLES = { start: 'Start here', run: 'Check websites', sources: 'Ravenna and other sources', ask: 'Ask', accuracy: 'Accuracy', review: 'To check', help: 'Help', changelog: 'Changelog', script: 'Technical details', 'sheet-setup': 'Google Sheet setup' };
       document.title = (view === 'school' ? 'School' : TITLES[view] || 'Schools') + ' · School Info Sheet';   // tells browser tabs apart
       document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.view === (view === 'school' ? 'schools' : view)));
       if (view === 'start') return await viewStart();
@@ -2902,6 +3007,7 @@
       if (view === 'accuracy') return await viewAccuracy();
       if (view === 'review') return await viewReview();
       if (view === 'help') return viewHelp(hash.split('/')[1]);
+      if (view === 'changelog') return viewChangelog();
       if (view === 'sheet-setup') return await viewSheetSetup();
       if (view === 'script') return await viewScript(hash.slice('script/'.length));
       return viewSchools();
